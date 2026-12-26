@@ -180,6 +180,7 @@ function rows_(name) {
     const o = { _row: i + 2 };
     h.forEach((k, j) => {
       let x = v[j];
+      if (x instanceof Date) x = Utilities.formatDate(x, sheetTz_(), 'yyyy-MM-dd'); // purane rows jinhe Sheet ne date bana diya tha
       if (NUMF[k]) x = x === '' ? null : Number(x);
       else if (JSONF[k]) { try { x = x ? JSON.parse(x) : null; } catch (e) { x = null; } }
       else x = String(x);
@@ -188,10 +189,23 @@ function rows_(name) {
     return o;
   });
 }
+let TZS_ = null;
+function sheetTz_() { return TZS_ || (TZS_ = SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone() || TZ); }
 function cell_(k, v) {
-  if (v === null || v === undefined) return '';
-  if (JSONF[k]) return JSON.stringify(v);
-  return String(v);
+  if (v === null || v === undefined || v === '') return '';
+  if (NUMF[k] && typeof v === 'number') return v;
+  const t = JSONF[k] ? JSON.stringify(v) : String(v);
+  return "'" + t; // ' lagane se Sheet ise hamesha text rakhta hai (date/number/formula nahi banata); padhte waqt ' nahi aata
+}
+/* Ek din ki ek hi attendance: agar galti se do row ban gayi hon to pehli (sabse jaldi punch-in) rakho, out doosri se le lo */
+function attRows_() {
+  const m = {}, out = [];
+  rows_('Attendance').sort((x, y) => (x.in || 9e15) - (y.in || 9e15)).forEach(r => {
+    const k = r.day + '|' + r.sid, a = m[k];
+    if (!a) { m[k] = r; out.push(r); return; }
+    if (!a.out && r.out) ['out', 'outLat', 'outLng', 'outReal', 'outSelfie'].forEach(f => { a[f] = r[f]; });
+  });
+  return out;
 }
 function append_(name, o) {
   sheet_(name).appendRow(SHEETS[name].map(k => cell_(k, o[k])));
@@ -254,7 +268,7 @@ function staffMe_(p, s) {
   const me = staffRow_(s.id), month = today_().slice(0, 7);
   return {
     today: today_(), me: clean_(me), rules: rules_(), motiv: setting_('motiv', null),
-    att: rows_('Attendance').filter(x => x.sid === s.id && x.day.startsWith(month)).map(clean_),
+    att: attRows_().filter(x => x.sid === s.id && x.day.startsWith(month)).map(clean_),
     visits: rows_('Visits').filter(x => x.sid === s.id && x.day.startsWith(month)).map(clean_),
     leaves: rows_('Leaves').filter(x => x.sid === s.id).slice(-20).map(clean_)
   };
@@ -265,7 +279,7 @@ function punch_(p, s) {
   const sf = saveImg_(p.selfie, s.id + '-' + day + '-punch.jpg');
   if (!sf) throw new Error('Selfie zaroori hai');
   return withLock_(() => {
-    const r = rows_('Attendance').find(x => x.sid === s.id && x.day === day);
+    const r = attRows_().find(x => x.sid === s.id && x.day === day);
     if (!r) { append_('Attendance', { day: day, sid: s.id, in: now, lat: num_(p.lat), lng: num_(p.lng), real: p.real ? 'yes' : 'no', selfie: sf }); return 'in'; }
     if (r.out) throw new Error('Aaj ka din pehle hi poora ho chuka hai');
     update_('Attendance', r._row, { out: now, outLat: num_(p.lat), outLng: num_(p.lng), outReal: p.real ? 'yes' : 'no', outSelfie: sf });
@@ -275,7 +289,7 @@ function punch_(p, s) {
 function visit_(p, s) {
   staffRow_(s.id);
   const day = today_();
-  if (!rows_('Attendance').some(x => x.sid === s.id && x.day === day)) throw new Error('Pehle punch-in karo');
+  if (!attRows_().some(x => x.sid === s.id && x.day === day)) throw new Error('Pehle punch-in karo');
   const dealer = str_(p.dealer, 120).trim();
   if (!dealer) throw new Error('Dealer ka naam likho');
   const sf = saveImg_(p.selfie, s.id + '-' + day + '-visit.jpg');
@@ -296,7 +310,7 @@ function dash_() {
   return {
     today: today_(), rules: rules_(), motiv: setting_('motiv', null), aiOn: !!PropertiesService.getScriptProperties().getProperty('CLAUDE_API_KEY'),
     staff: rows_('Staff').map(r => Object.assign(clean_(r), { hasPin: !!r.pinHash })),
-    att: rows_('Attendance').filter(x => x.day.startsWith(month)).map(clean_),
+    att: attRows_().filter(x => x.day.startsWith(month)).map(clean_),
     visits: rows_('Visits').filter(x => x.day.startsWith(month)).map(clean_),
     leaves: rows_('Leaves').slice(-200).map(clean_),
     applyOpen: setting_('applyOpen', true) !== false,
