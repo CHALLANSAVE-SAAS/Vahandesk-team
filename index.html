@@ -472,10 +472,21 @@ function login_(p) {
   cache.remove(fk);
   return newSession_(role, role === 'admin' ? 'admin' : id, name);
 }
+/* Login 30 din chalta hai (signed token, Cache par nirbhar nahi). PIN badalne ya staff band karne par purana login apne aap khatam. */
+const SES_DAYS = 30;
+function sign_(t) {
+  const key = PropertiesService.getScriptProperties().getProperty('SALT') || '';
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(t, key)).replace(/=+$/, '');
+}
+function pinMark_(role, id) {
+  if (role === 'admin') return hash_('admin|' + PropertiesService.getScriptProperties().getProperty('ADMIN_PIN')).slice(0, 10);
+  const r = rows_(role === 'staff' ? 'Staff' : 'Cands').find(x => x.id === id);
+  if (!r || !r.pinHash || (role === 'staff' && r.active === 'no') || (role === 'cand' && r.sid)) return '';
+  return r.pinHash.slice(0, 10);
+}
 function newSession_(role, id, name) {
-  const tok = Utilities.getUuid() + Utilities.getUuid().slice(0, 8);
-  CacheService.getScriptCache().put('t:' + tok, JSON.stringify({ role: role, id: id }), 21600);
-  return { token: tok, role: role, id: id, name: name };
+  const body = Utilities.base64EncodeWebSafe(JSON.stringify({ r: role, i: id, e: Date.now() + SES_DAYS * 864e5, m: pinMark_(role, id) })).replace(/=+$/, '');
+  return { token: body + '.' + sign_(body), role: role, id: id, name: name };
 }
 
 /* ---------- online job application (bina login) ---------- */
@@ -492,8 +503,9 @@ function apply_(p) {
   const cache = CacheService.getScriptCache(), hk = 'ap:' + Utilities.formatDate(new Date(), TZ, 'yyyyMMddHH');
   const n = Number(cache.get(hk) || 0);
   if (n >= APPLY_MAX_HOUR) throw new Error('Abhi bahut applications aa rahi hain — thodi der baad try karo');
-  if (rows_('Cands').some(x => String(x.phone).replace(/\D/g, '').slice(-10) === phone && x.status !== 'reject'))
-    throw new Error('Is mobile number se pehle hi apply ho chuka hai. Apni Candidate ID aur PIN se login karo.');
+  const old = rows_('Cands').find(x => String(x.phone).replace(/\D/g, '').slice(-10) === phone && x.status !== 'reject');
+  if (old && old.status === 'applied' && old.pinHash === hash_(pin) && Date.now() - (old.created || 0) < 3600000) return newSession_('cand', old.id, old.name); // network retry
+  if (old) throw new Error('Is mobile number se pehle hi apply ho chuka hai. Apni Candidate ID aur PIN se login karo.');
   const id = 'C-' + Math.floor(1000 + Math.random() * 9000) + String(Date.now()).slice(-2);
   const rs = saveResume_(p.resume, id + '-resume');
   withLock_(() => {
@@ -518,11 +530,14 @@ function saveResume_(dataUrl, name) {
 }
 function applyOpenSet_(p) { setSetting_('applyOpen', !!p.open); return !!p.open; }
 function session_(tok) {
-  const v = tok && CacheService.getScriptCache().get('t:' + tok);
-  if (!v) throw new Error('LOGIN');
-  return JSON.parse(v);
+  const parts = String(tok || '').split('.');
+  if (parts.length !== 2 || sign_(parts[0]) !== parts[1]) throw new Error('LOGIN');
+  let v;
+  try { v = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString()); } catch (e) { throw new Error('LOGIN'); }
+  if (!v || !(v.e > Date.now()) || !v.m || pinMark_(v.r, v.i) !== v.m) throw new Error('LOGIN');
+  return { role: v.r, id: v.i };
 }
-function logout_(p, s, tok) { CacheService.getScriptCache().remove('t:' + tok); return true; }
+function logout_() { return true; }
 
 /* ---------- sheet helpers ---------- */
 function sheet_(name) {
@@ -547,6 +562,7 @@ function rows_(name) {
     h.forEach((k, j) => {
       let x = v[j];
       if (x instanceof Date) x = Utilities.formatDate(x, sheetTz_(), 'yyyy-MM-dd'); // purane rows jinhe Sheet ne date bana diya tha
+      if (typeof x === 'string' && x.charAt(0) === "'") x = x.slice(1); // agar Sheet ne ' ko text mein hi rakh liya ho
       if (NUMF[k]) x = x === '' ? null : Number(x);
       else if (JSONF[k]) { try { x = x ? JSON.parse(x) : null; } catch (e) { x = null; } }
       else x = String(x);
@@ -648,6 +664,7 @@ function punch_(p, s) {
     const r = attRows_().find(x => x.sid === s.id && x.day === day);
     if (!r) { append_('Attendance', { day: day, sid: s.id, in: now, lat: num_(p.lat), lng: num_(p.lng), real: p.real ? 'yes' : 'no', selfie: sf }); return 'in'; }
     if (r.out) throw new Error('Aaj ka din pehle hi poora ho chuka hai');
+    if (now - (r.in || 0) < 10 * 60000) return 'dup'; // 10 minute ke andar dobara dabaya (double tap / network retry) — punch-out mat karo
     update_('Attendance', r._row, { out: now, outLat: num_(p.lat), outLng: num_(p.lng), outReal: p.real ? 'yes' : 'no', outSelfie: sf });
     return 'out';
   });
@@ -658,6 +675,7 @@ function visit_(p, s) {
   if (!attRows_().some(x => x.sid === s.id && x.day === day)) throw new Error('Pehle punch-in karo');
   const dealer = str_(p.dealer, 120).trim();
   if (!dealer) throw new Error('Dealer ka naam likho');
+  if (rows_('Visits').some(x => x.sid === s.id && x.dealer.toLowerCase() === dealer.toLowerCase() && Date.now() - (x.t || 0) < 3 * 60000)) return true; // double tap / retry
   const sf = saveImg_(p.selfie, s.id + '-' + day + '-visit.jpg');
   if (!sf) throw new Error('Visit ki selfie zaroori hai');
   append_('Visits', { id: Utilities.getUuid(), day: day, sid: s.id, t: Date.now(), dealer: dealer, result: RESULTS.indexOf(p.result) >= 0 ? p.result : 'Demo diya', note: str_(p.note, 500), lat: num_(p.lat), lng: num_(p.lng), real: p.real ? 'yes' : 'no', selfie: sf });
@@ -666,6 +684,7 @@ function visit_(p, s) {
 function leave_(p, s) {
   staffRow_(s.id);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.date))) throw new Error('Date chuno');
+  if (rows_('Leaves').some(x => x.sid === s.id && x.date === String(p.date) && x.st === 'pending')) return true;
   append_('Leaves', { id: Utilities.getUuid(), sid: s.id, date: p.date, why: str_(p.why, 300), st: 'pending', at: Date.now() });
   return true;
 }
@@ -696,6 +715,8 @@ function staffSave_(p) {
     if (!p.id) {
       if (!str_(p.name, 80).trim()) throw new Error('Naam likho');
       if (!p.pin) throw new Error('Login PIN daalo');
+      const dup = rows_('Staff').find(x => x.name === str_(p.name, 80).trim() && x.phone === str_(p.phone, 16) && Date.now() - (Number(x.created) || 0) < 600000);
+      if (dup) return dup.id; // double tap / retry
       const id = nextId_(area);
       append_('Staff', { id: id, name: str_(p.name, 80).trim(), area: area, phone: str_(p.phone, 16), pinHash: hash_(p.pin), active: 'yes', created: Date.now() });
       return id;
@@ -807,6 +828,8 @@ function ivNext_(p, s) {
   candGate_(r);
   const iv = r.iv && r.iv.qa ? r.iv : { qa: [], done: false };
   if (iv.done) return candView_(r);
+  const before = iv.qa.filter(x => x.a).length;
+  if (p.answer && p.n != null && Number(p.n) !== before) return candView_(r); // ye jawab pehle hi save ho chuka (network retry)
   const last = iv.qa[iv.qa.length - 1];
   if (last && !last.a) {
     const ans = str_(p.answer, 2000).trim();
@@ -954,7 +977,10 @@ window.VD_DEMO=(()=>{
         getFileById:id=>({getParents:()=>{let d=false;return{hasNext:()=>!d,next:()=>{d=true;return{getId:()=>'FOLDER'}}}},getBlob:()=>{const f=st.files[id];if(!f)throw new Error('nahi mila');return{getBytes:()=>b64d(f.b),getContentType:()=>f.t}}})},
       Utilities:{getUuid:()=>crypto.randomUUID?crypto.randomUUID():String(Math.random()).slice(2)+Date.now(),base64Encode:b64e,base64Decode:b64d,
         computeDigest:(a,s)=>{let h1=0x811c9dc5,h2=0;for(let i=0;i<s.length;i++){h1=Math.imul(h1^s.charCodeAt(i),16777619);h2=(h2*31+s.charCodeAt(i))|0}return [h1>>>24,h1>>>16,h1>>>8,h1,h2>>>24,h2>>>16,h2>>>8,h2]},
-        DigestAlgorithm:{SHA_256:1},Charset:{UTF_8:1},formatDate:d=>d.toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'}),newBlob:(bytes,type)=>({bytes,type})},
+        computeHmacSha256Signature:(v,k)=>{let h1=0x811c9dc5,h2=7;const t=k+'|'+v;for(let i=0;i<t.length;i++){h1=Math.imul(h1^t.charCodeAt(i),16777619);h2=(h2*33+t.charCodeAt(i))|0}return [h1>>>24,h1>>>16,h1>>>8,h1,h2>>>24,h2>>>16,h2>>>8,h2]},
+        base64EncodeWebSafe:b=>(typeof b==='string'?btoa(unescape(encodeURIComponent(b))):b64e(b)).replace(/\+/g,'-').replace(/\//g,'_'),
+        base64DecodeWebSafe:s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';return b64d(s)},
+        DigestAlgorithm:{SHA_256:1},Charset:{UTF_8:1},formatDate:d=>d.toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'}),newBlob:(bytes,type)=>({bytes,type,getDataAsString:()=>decodeURIComponent(escape(String.fromCharCode(...bytes.map(x=>x&255))))})},
       ContentService:{createTextOutput:t=>({t,setMimeType(){return this}}),MimeType:{JSON:1}},
       UrlFetchApp:{fetch(){throw new Error('Demo mein AI nahi chalta — asli setup mein CLAUDE_API_KEY se chalega')}}
     };
@@ -1035,16 +1061,31 @@ const demoBox=()=>{const b=$('#demoBox');if(!b)return;b.hidden=api()!=='demo';if
 let SES=null;try{SES=JSON.parse(localStorage.getItem('vd-ses'))}catch(e){}
 let busyN=0;const busy=on=>{busyN+=on?1:-1;$('#busy').hidden=busyN<=0};
 const isDemo=()=>api()==='demo';
-async function call(action,payload={},quiet){
+const INFLIGHT=new Map(),READ_ONLY={me:1,dash:1,candMe:1,pub:1,imgs:1};
+function call(action,payload={},quiet){
+  const k=action+'|'+JSON.stringify(payload);
+  if(INFLIGHT.has(k))return INFLIGHT.get(k); // double tap: wahi request dobara mat bhejo
+  const p=call1(action,payload,quiet).finally(()=>INFLIGHT.delete(k));INFLIGHT.set(k,p);return p;
+}
+async function call1(action,payload,quiet){
   const tok=SES&&SES.token;
   if(!quiet)busy(true);
   try{
     if(isDemo()){await new Promise(r=>setTimeout(r,200));try{return window.VD_DEMO.call(action,payload,tok)}catch(e){if(e.message==='LOGIN'&&action!=='login'){logout(true);throw new Error('Login dobara karo')}throw e}}
-    const r=await fetch(api(),{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action,payload,token:tok})});
-    const j=await r.json();
+    let j,tries=READ_ONLY[action]?2:1;
+    for(let t=1;;t++){
+      const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),READ_ONLY[action]?45000:90000);
+      try{const r=await fetch(api(),{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action,payload,token:tok}),signal:ac.signal});
+        const txt=await r.text();try{j=JSON.parse(txt)}catch(e){throw new Error('Server ka jawab samajh nahi aaya. Admin: Apps Script deploy mein "Who has access: Anyone" check karo.')}
+        break}
+      catch(e){if(t<tries&&(e.name==='AbortError'||e instanceof TypeError))continue;
+        if(e.name==='AbortError')throw new Error('Network bahut slow hai — thodi der baad dobara try karo');
+        if(e instanceof TypeError)throw new Error('Internet ya server se connect nahi hua — net check karke dobara try karo');throw e}
+      finally{clearTimeout(tm)}
+    }
     if(!j.ok){if(j.error==='LOGIN'&&action!=='login'){logout(true);throw new Error('Login dobara karo')}throw new Error(j.error||'Kuch gadbad hui')}
     return j.data;
-  }catch(e){if(e instanceof TypeError)throw new Error('Internet ya server se connect nahi hua');throw e}
+  }
   finally{if(!quiet)busy(false)}
 }
 async function act(p,ok){try{const r=await p;if(ok)toast(ok);return r??true}catch(e){toast(e.message||'Save nahi hua');return false}}
@@ -1081,10 +1122,10 @@ const base=id=>{const s=S.staff.find(x=>x.id===id),a=AREAS[s?.area]||AREAS.UP;re
 const okPt=p=>p.lat!=null&&p.lng!=null&&!isNaN(p.lat)&&!isNaN(p.lng);
 function trip(id,day){
   const a=S.att[day+'|'+id];if(!a)return {pts:[],legs:[],all:0,out:0,pet:0};
-  const pts=[{lat:a.lat,lng:a.lng,lab:'Punch-in'}];
-  S.visits.filter(v=>v.sid===id&&v.day===day).sort((x,y)=>x.t-y.t).forEach(v=>pts.push({lat:v.lat,lng:v.lng,lab:v.dealer}));
-  if(a.out)pts.push({lat:a.outLat,lng:a.outLng,lab:'Punch-out'});
-  const P=pts.filter(okPt),b=base(id),r=S.rules,isOut=p=>hav(p,b)>r.prad;
+  const pts=[{lat:a.lat,lng:a.lng,lab:'Punch-in',real:a.real}];
+  S.visits.filter(v=>v.sid===id&&v.day===day).sort((x,y)=>x.t-y.t).forEach(v=>pts.push({lat:v.lat,lng:v.lng,lab:v.dealer,real:v.real}));
+  if(a.out)pts.push({lat:a.outLat,lng:a.outLng,lab:'Punch-out',real:a.outReal});
+  const P=pts.filter(p=>okPt(p)&&p.real) /* bina asli GPS wale point km mein nahi ginte */,b=base(id),r=S.rules,isOut=p=>hav(p,b)>r.prad;
   P.forEach(p=>p.o=isOut(p));
   const legs=[];for(let i=1;i<P.length;i++){const km=hav(P[i-1],P[i])*r.proad;legs.push({f:P[i-1],t:P[i],km,out:P[i-1].o||P[i].o})}
   const all=legs.reduce((n,l)=>n+l.km,0),out=legs.filter(l=>l.out).reduce((n,l)=>n+l.km,0);
@@ -1123,9 +1164,24 @@ document.addEventListener('click',e=>{const t=e.target;if(t.matches('img[data-im
 function shrink(file,side=160,q=.7,limit=0){return new Promise((ok,no)=>{if(!file)return no();const r=new FileReader();r.onerror=no;r.onload=()=>{const im=new Image();im.onerror=no;im.onload=()=>{let s=side,qq=q,url='';
   for(let k=0;k<8;k++){const z=Math.min(1,s/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=Math.round(im.width*z);c.height=Math.round(im.height*z);c.getContext('2d').drawImage(im,0,0,c.width,c.height);url=c.toDataURL('image/jpeg',qq);if(!limit||url.length<limit)break;s*=.8;qq=Math.max(.5,qq-.07)}
   ok(url)};im.src=r.result};r.readAsDataURL(file)})}
-function gps(area){return new Promise(ok=>{const f=()=>{const a=AREAS[area]||AREAS.UP;ok({lat:a[0],lng:a[1],real:false})};
-  if(!navigator.geolocation)return f();
-  navigator.geolocation.getCurrentPosition(p=>ok({lat:p.coords.latitude,lng:p.coords.longitude,real:true}),f,{timeout:12000,enableHighAccuracy:true,maximumAge:30000})})}
+function gpsOnce(o){return new Promise(ok=>navigator.geolocation.getCurrentPosition(p=>ok({ok:true,lat:p.coords.latitude,lng:p.coords.longitude,real:true}),e=>ok({ok:false,why:e&&e.code===1?'denied':e&&e.code===2?'off':'timeout'}),o))}
+async function gps(area){
+  if(isDemo()){const a=AREAS[area]||AREAS.UP;return {ok:true,lat:a[0]+Math.random()*.02,lng:a[1]+Math.random()*.02,real:true,demo:true}}
+  if(!window.isSecureContext)return {ok:false,why:'insecure'};
+  if(!navigator.geolocation)return {ok:false,why:'nosupport'};
+  let g=await gpsOnce({enableHighAccuracy:true,timeout:15000,maximumAge:30000});
+  if(!g.ok&&g.why!=='denied')g=await gpsOnce({enableHighAccuracy:false,timeout:20000,maximumAge:120000});
+  return g;
+}
+const GPS_HELP={
+  denied:['Location ki permission band hai','Chrome mein upar address ke paas wale icon (🔒 ya ⓘ) ko dabao → <b>Permissions</b> → <b>Location</b> → <b>Allow</b>. Agar wahan nahi dikhe: phone ki Settings → Apps → Chrome → Permissions → Location → <b>Allow</b>.'],
+  off:['Phone ki Location (GPS) band hai','Screen ke upar se neeche swipe karo aur <b>Location</b> ON karo. Phir neeche "Dobara try karo" dabao.'],
+  timeout:['GPS signal nahi mila','Location ON rakho, khuli jagah ya khidki ke paas jaao. Settings → Location → <b>Google Location Accuracy</b> ON karo. Phir dobara try karo.'],
+  nosupport:['Ye browser location nahi de raha','App ka link <b>Google Chrome</b> mein kholo.'],
+  insecure:['Location ke liye sahi link chahiye','App ka https:// wala link Chrome mein kholo.']};
+function gpsFail(g,retry){const h=GPS_HELP[g.why]||GPS_HELP.timeout;
+  $('#dlgB').innerHTML=`<h3>📍 ${h[0]}</h3><p>Punch-in, punch-out aur visit ke liye asli location zaroori hai, isliye ye save nahi hua.</p><p>${h[1]}</p><p class="mut">Tip: Samsung Internet ya kisi doosre browser mein dikkat aaye to yahi link <b>Google Chrome</b> mein kholo.</p><button class="p" id="gpsRetry" style="width:100%">Dobara try karo</button>`;
+  if(!dlg.open)dlg.showModal();$('#gpsRetry').onclick=()=>{dlg.close();retry()}}
 function pickSelfie(){return new Promise(ok=>{const i=document.createElement('input');i.type='file';i.accept='image/*';i.capture='user';i.onchange=()=>ok(i.files[0]);i.click()})}
 const cleanPh=v=>String(v||'').replace(/[^0-9+ ]/g,'').trim().slice(0,16);
 const setVal=(id,v)=>{const e=$('#'+id);if(document.activeElement!==e)e.value=v};
@@ -1198,7 +1254,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-demo]');if
   if(e.target.id==='demoReset'){window.VD_DEMO.reset();toast('Demo data naya ho gaya');demoBox()}
   if(e.target.id==='demoGo'){localStorage.setItem('vd-api','demo');applyRole()}});
 $('#lgPin').onkeydown=e=>{if(e.key==='Enter')$('#lgBtn').click()};
-function logout(silent){if(SES&&!silent)call('logout',{},true).catch(()=>{});SES=null;localStorage.removeItem('vd-ses');ROLE='login';LS='pick';S.chat=[];applyRole();if(silent)toast('Login dobara karo')}
+function logout(silent){SES=null;localStorage.removeItem('vd-ses');ROLE='login';LS='pick';S.chat=[];applyRole();if(silent)toast('Login dobara karo')}
 $('#logout').onclick=()=>logout(false);
 $('#refresh').onclick=()=>reload();
 
@@ -1230,7 +1286,7 @@ function rCand(){
 async function ivStep(answer){
   $('#ivStart').disabled=$('#ivSend').disabled=true;
   $('#ivChat').insertAdjacentHTML('beforeend','<div class="msg a">Agla sawal aa raha hai…</div>');$('#ivChat').scrollTop=1e9;
-  const r=await act(call('ivNext',answer?{answer}:{},true));
+  const r=await act(call('ivNext',answer?{answer,n:((S.cand.iv||{}).qa||[]).filter(x=>x.a).length}:{},true));
   $('#ivStart').disabled=$('#ivSend').disabled=false;
   if(r){S.cand=r;if(answer)$('#ivA').value=''}
   rCand();
@@ -1274,10 +1330,16 @@ $('#punchBtn').onclick=async()=>{
   busyF.punch=true;rStaff();
   const [sf,g]=await Promise.all([shrink(f).catch(()=>''),gps(me.area)]);
   if(!sf){busyF.punch=false;rStaff();return toast('Selfie nahi khuli — dobara try karo')}
-  const r=await act(call('punch',{selfie:sf,...g}));
-  busyF.punch=false;
-  if(r){toast(r==='in'?'Punch-in ho gaya — aaj ka din shubh ho!':'Punch-out ho gaya');if(!g.real)toast('GPS nahi mila — location ON karke rakho');await reload(true)}else rStaff();
+  punchSend(sf,g);
 };
+async function punchSend(sf,g){
+  const me=S.staff[0];busyF.punch=true;rStaff();
+  if(!g){g=await gps(me.area)}
+  if(!g.ok){busyF.punch=false;rStaff();return gpsFail(g,()=>punchSend(sf,null))}
+  const r=await act(call('punch',{selfie:sf,lat:g.lat,lng:g.lng,real:true}));
+  busyF.punch=false;
+  if(r){toast(r==='in'?'Punch-in ho gaya — aaj ka din shubh ho!':r==='dup'?'Punch-in ho chuka hai ✓ (punch-out 10 minute baad kar paoge)':'Punch-out ho gaya');await reload(true)}else rStaff();
+}
 $('#visitBtn').onclick=async()=>{
   const me=S.staff[0];if(!me||busyF.visit)return;
   if(!S.att[today+'|'+me.id])return toast('Pehle punch-in karo');
@@ -1285,10 +1347,18 @@ $('#visitBtn').onclick=async()=>{
   if(!d)return toast('Dealer ka naam likho');if(!f)return toast('Visit ki selfie zaroori hai');
   busyF.visit=true;$('#visitBtn').disabled=true;$('#visitBtn').textContent='Save ho raha hai…';
   const [sf,g]=await Promise.all([shrink(f).catch(()=>''),gps(me.area)]);
-  const r=sf?await act(call('visit',{dealer:d,result:$('#vResult').value,note:$('#vNote').value,selfie:sf,...g}),'Visit save ho gaya'):(toast('Selfie nahi khuli'),false);
-  if(r){$('#vDealer').value=$('#vNote').value='';$('#vSelfie').value='';await reload(true)}
-  busyF.visit=false;$('#visitBtn').disabled=false;$('#visitBtn').textContent='Visit save karo';
+  if(!sf){toast('Selfie nahi khuli');return visitDone()}
+  visitSend(sf,g,d);
 };
+function visitDone(){busyF.visit=false;$('#visitBtn').disabled=false;$('#visitBtn').textContent='Visit save karo'}
+async function visitSend(sf,g,d){
+  const me=S.staff[0];busyF.visit=true;$('#visitBtn').disabled=true;$('#visitBtn').textContent='Location le rahe hain…';
+  if(!g)g=await gps(me.area);
+  if(!g.ok){visitDone();return gpsFail(g,()=>visitSend(sf,null,d))}
+  const r=await act(call('visit',{dealer:d,result:$('#vResult').value,note:$('#vNote').value,selfie:sf,lat:g.lat,lng:g.lng,real:true}),'Visit save ho gaya');
+  if(r){$('#vDealer').value=$('#vNote').value='';$('#vSelfie').value='';await reload(true)}
+  visitDone();
+}
 $('#lvBtn').onclick=async()=>{const d=$('#lvDate').value;if(!d)return toast('Date chuno');if(await act(call('leave',{date:d,why:$('#lvWhy').value}),'Request admin ko chali gayi')){$('#lvWhy').value='';reload(true)}};
 
 /* ===== VISITING CARD ===== */

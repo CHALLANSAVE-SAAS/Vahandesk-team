@@ -106,10 +106,21 @@ function login_(p) {
   cache.remove(fk);
   return newSession_(role, role === 'admin' ? 'admin' : id, name);
 }
+/* Login 30 din chalta hai (signed token, Cache par nirbhar nahi). PIN badalne ya staff band karne par purana login apne aap khatam. */
+const SES_DAYS = 30;
+function sign_(t) {
+  const key = PropertiesService.getScriptProperties().getProperty('SALT') || '';
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(t, key)).replace(/=+$/, '');
+}
+function pinMark_(role, id) {
+  if (role === 'admin') return hash_('admin|' + PropertiesService.getScriptProperties().getProperty('ADMIN_PIN')).slice(0, 10);
+  const r = rows_(role === 'staff' ? 'Staff' : 'Cands').find(x => x.id === id);
+  if (!r || !r.pinHash || (role === 'staff' && r.active === 'no') || (role === 'cand' && r.sid)) return '';
+  return r.pinHash.slice(0, 10);
+}
 function newSession_(role, id, name) {
-  const tok = Utilities.getUuid() + Utilities.getUuid().slice(0, 8);
-  CacheService.getScriptCache().put('t:' + tok, JSON.stringify({ role: role, id: id }), 21600);
-  return { token: tok, role: role, id: id, name: name };
+  const body = Utilities.base64EncodeWebSafe(JSON.stringify({ r: role, i: id, e: Date.now() + SES_DAYS * 864e5, m: pinMark_(role, id) })).replace(/=+$/, '');
+  return { token: body + '.' + sign_(body), role: role, id: id, name: name };
 }
 
 /* ---------- online job application (bina login) ---------- */
@@ -126,8 +137,9 @@ function apply_(p) {
   const cache = CacheService.getScriptCache(), hk = 'ap:' + Utilities.formatDate(new Date(), TZ, 'yyyyMMddHH');
   const n = Number(cache.get(hk) || 0);
   if (n >= APPLY_MAX_HOUR) throw new Error('Abhi bahut applications aa rahi hain — thodi der baad try karo');
-  if (rows_('Cands').some(x => String(x.phone).replace(/\D/g, '').slice(-10) === phone && x.status !== 'reject'))
-    throw new Error('Is mobile number se pehle hi apply ho chuka hai. Apni Candidate ID aur PIN se login karo.');
+  const old = rows_('Cands').find(x => String(x.phone).replace(/\D/g, '').slice(-10) === phone && x.status !== 'reject');
+  if (old && old.status === 'applied' && old.pinHash === hash_(pin) && Date.now() - (old.created || 0) < 3600000) return newSession_('cand', old.id, old.name); // network retry
+  if (old) throw new Error('Is mobile number se pehle hi apply ho chuka hai. Apni Candidate ID aur PIN se login karo.');
   const id = 'C-' + Math.floor(1000 + Math.random() * 9000) + String(Date.now()).slice(-2);
   const rs = saveResume_(p.resume, id + '-resume');
   withLock_(() => {
@@ -152,11 +164,14 @@ function saveResume_(dataUrl, name) {
 }
 function applyOpenSet_(p) { setSetting_('applyOpen', !!p.open); return !!p.open; }
 function session_(tok) {
-  const v = tok && CacheService.getScriptCache().get('t:' + tok);
-  if (!v) throw new Error('LOGIN');
-  return JSON.parse(v);
+  const parts = String(tok || '').split('.');
+  if (parts.length !== 2 || sign_(parts[0]) !== parts[1]) throw new Error('LOGIN');
+  let v;
+  try { v = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString()); } catch (e) { throw new Error('LOGIN'); }
+  if (!v || !(v.e > Date.now()) || !v.m || pinMark_(v.r, v.i) !== v.m) throw new Error('LOGIN');
+  return { role: v.r, id: v.i };
 }
-function logout_(p, s, tok) { CacheService.getScriptCache().remove('t:' + tok); return true; }
+function logout_() { return true; }
 
 /* ---------- sheet helpers ---------- */
 function sheet_(name) {
@@ -181,6 +196,7 @@ function rows_(name) {
     h.forEach((k, j) => {
       let x = v[j];
       if (x instanceof Date) x = Utilities.formatDate(x, sheetTz_(), 'yyyy-MM-dd'); // purane rows jinhe Sheet ne date bana diya tha
+      if (typeof x === 'string' && x.charAt(0) === "'") x = x.slice(1); // agar Sheet ne ' ko text mein hi rakh liya ho
       if (NUMF[k]) x = x === '' ? null : Number(x);
       else if (JSONF[k]) { try { x = x ? JSON.parse(x) : null; } catch (e) { x = null; } }
       else x = String(x);
@@ -282,6 +298,7 @@ function punch_(p, s) {
     const r = attRows_().find(x => x.sid === s.id && x.day === day);
     if (!r) { append_('Attendance', { day: day, sid: s.id, in: now, lat: num_(p.lat), lng: num_(p.lng), real: p.real ? 'yes' : 'no', selfie: sf }); return 'in'; }
     if (r.out) throw new Error('Aaj ka din pehle hi poora ho chuka hai');
+    if (now - (r.in || 0) < 10 * 60000) return 'dup'; // 10 minute ke andar dobara dabaya (double tap / network retry) — punch-out mat karo
     update_('Attendance', r._row, { out: now, outLat: num_(p.lat), outLng: num_(p.lng), outReal: p.real ? 'yes' : 'no', outSelfie: sf });
     return 'out';
   });
@@ -292,6 +309,7 @@ function visit_(p, s) {
   if (!attRows_().some(x => x.sid === s.id && x.day === day)) throw new Error('Pehle punch-in karo');
   const dealer = str_(p.dealer, 120).trim();
   if (!dealer) throw new Error('Dealer ka naam likho');
+  if (rows_('Visits').some(x => x.sid === s.id && x.dealer.toLowerCase() === dealer.toLowerCase() && Date.now() - (x.t || 0) < 3 * 60000)) return true; // double tap / retry
   const sf = saveImg_(p.selfie, s.id + '-' + day + '-visit.jpg');
   if (!sf) throw new Error('Visit ki selfie zaroori hai');
   append_('Visits', { id: Utilities.getUuid(), day: day, sid: s.id, t: Date.now(), dealer: dealer, result: RESULTS.indexOf(p.result) >= 0 ? p.result : 'Demo diya', note: str_(p.note, 500), lat: num_(p.lat), lng: num_(p.lng), real: p.real ? 'yes' : 'no', selfie: sf });
@@ -300,6 +318,7 @@ function visit_(p, s) {
 function leave_(p, s) {
   staffRow_(s.id);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.date))) throw new Error('Date chuno');
+  if (rows_('Leaves').some(x => x.sid === s.id && x.date === String(p.date) && x.st === 'pending')) return true;
   append_('Leaves', { id: Utilities.getUuid(), sid: s.id, date: p.date, why: str_(p.why, 300), st: 'pending', at: Date.now() });
   return true;
 }
@@ -330,6 +349,8 @@ function staffSave_(p) {
     if (!p.id) {
       if (!str_(p.name, 80).trim()) throw new Error('Naam likho');
       if (!p.pin) throw new Error('Login PIN daalo');
+      const dup = rows_('Staff').find(x => x.name === str_(p.name, 80).trim() && x.phone === str_(p.phone, 16) && Date.now() - (Number(x.created) || 0) < 600000);
+      if (dup) return dup.id; // double tap / retry
       const id = nextId_(area);
       append_('Staff', { id: id, name: str_(p.name, 80).trim(), area: area, phone: str_(p.phone, 16), pinHash: hash_(p.pin), active: 'yes', created: Date.now() });
       return id;
@@ -441,6 +462,8 @@ function ivNext_(p, s) {
   candGate_(r);
   const iv = r.iv && r.iv.qa ? r.iv : { qa: [], done: false };
   if (iv.done) return candView_(r);
+  const before = iv.qa.filter(x => x.a).length;
+  if (p.answer && p.n != null && Number(p.n) !== before) return candView_(r); // ye jawab pehle hi save ho chuka (network retry)
   const last = iv.qa[iv.qa.length - 1];
   if (last && !last.a) {
     const ans = str_(p.answer, 2000).trim();
