@@ -991,7 +991,7 @@ window.VD_DEMO=(()=>{
 <script>
 {
 /* Apps Script Web app URL yahan bhi likh sakte ho; warna link mein ?api=... se aata hai */
-const API_DEFAULT='';
+const API_DEFAULT='https://script.google.com/macros/s/AKfycbwKt-0zgI-w7mTVX1bXUmzkUj5moOgaRPkd6oukSOTJOV_5pmpRBadSktHsNshvLvY/exec';
 
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1012,7 +1012,9 @@ const UP_DOCS=DOCS.filter(d=>!['offer','nda'].includes(d[0]));
 /* ===== API ===== */
 const API_RE=/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
 (()=>{const u=new URL(location.href),q=u.searchParams.get('api');if(q&&API_RE.test(q)){localStorage.setItem('vd-api',q);u.searchParams.delete('api');history.replaceState(null,'',u.pathname+u.search+u.hash)}})();
+if(API_DEFAULT&&API_DEFAULT!=='demo'&&localStorage.getItem('vd-api')==='demo')localStorage.removeItem('vd-api');
 const api=()=>localStorage.getItem('vd-api')||API_DEFAULT;
+const appLink=()=>location.origin+location.pathname+(api()&&api()!==API_DEFAULT?'?api='+encodeURIComponent(api()):'');
 const demoBox=()=>{const b=$('#demoBox');if(!b)return;b.hidden=api()!=='demo';if(api()!=='demo')return;const i=window.VD_DEMO.info();
   b.innerHTML=`<h3>Demo — ek tap mein login</h3><p class="mut" style="margin-top:0">Ye nakli data ke saath demo hai, sab kuch isi phone mein save hota hai. Asli app mein data aapki Google Sheet mein jaayega.</p><div class="row"><button class="p" data-demo="admin">Admin</button><button class="p" data-demo="staff">Staff (${esc(i.staff)})</button><button class="p" data-demo="cand">Job candidate</button></div><p class="mut">PIN: admin 123456 · staff 1234 · candidate 5678</p><p class="mut">Naye aadmi ki tarah apply karke dekhna ho: upar "Job ke liye (Candidate)" → "Naya application bharo".</p><button id="demoReset">Demo data reset karo</button>`};
 let SES=null;try{SES=JSON.parse(localStorage.getItem('vd-ses'))}catch(e){}
@@ -1356,7 +1358,7 @@ $('#nsBtn').onclick=async()=>{const name=$('#nsName').value.trim(),pin=$('#nsPin
   const id=await act(call('staffSave',{name,phone:cleanPh($('#nsPhone').value),area:$('#nsArea').value,pin}));
   if(id){$('#nsName').value=$('#nsPhone').value=$('#nsPin').value='';await reload(true);showLoginInfo(id,name,pin,'staff')}};
 function showLoginInfo(id,name,pin,kind){
-  const link=location.origin+location.pathname+'?api='+encodeURIComponent(api());
+  const link=appLink();
   const txt=`Namaste ${name}! VahanDesk Team app ka link: ${link}\nLogin: "${kind==='cand'?'Job candidate':'Staff'}" chuno\nID: ${id}\nPIN: ${pin}\nApna PIN kisi ko mat batana.`;
   $('#dlgB').innerHTML=`<h3>${esc(id)} ban gaya</h3><p>Ye message ${esc(name)} ko WhatsApp par bhejo:</p><pre class="letter">${esc(txt)}</pre><div class="row"><button class="p" id="liCopy">Copy karo</button><a class="btn" href="https://wa.me/?text=${encodeURIComponent(txt)}" target="_blank" rel="noopener">WhatsApp kholo</a></div>`;
   dlg.showModal();$('#liCopy').onclick=async()=>{try{await navigator.clipboard.writeText(txt);toast('Copy ho gaya')}catch(e){toast('Copy nahi hua')}};
@@ -1450,7 +1452,7 @@ function rOC(){
   else x+=`<p><span class="tag ok">✓ Sign ho gaya</span> ${esc(c.acceptedName)} · ${new Date(c.acceptedAt).toLocaleString('en-IN')}</p><button class="p" id="cJoin" style="width:100%">Join karao (Staff ID banao)</button><small>Candidate ki staff login ID ban jaayegi; PIN wahi rahega.</small>`;
   x+=`<div class="row" style="margin-top:12px"><button data-gen="q">Offline interview sawal</button><button id="cInfo">Login message</button></div><pre id="cOut" class="letter" style="display:none"></pre>`;
   $('#dlgB').innerHTML=x;fillImgs();
-  const wa=$('#cWa');if(wa){const link=location.origin+location.pathname+'?api='+encodeURIComponent(api());const t=c.status==='select'?`Badhai ho ${c.name}! VahanDesk mein Field Marketing Executive ke liye aap interview mein select ho gaye ho. App kholo: ${link}\n"Job ke liye (Candidate)" → Login, ID ${c.id} aur apna PIN daalo, aur apne documents upload karo.`:`Namaste ${c.name}! VahanDesk mein Field Marketing Executive ke liye aap interview ke liye shortlist ho gaye ho. App kholo: ${link}\n"Job ke liye (Candidate)" → Login, ID ${c.id} aur apna PIN daalo, phir interview do.`;wa.href=`https://wa.me/91${String(c.phone).replace(/\D/g,'').slice(-10)}?text=${encodeURIComponent(t)}`}
+  const wa=$('#cWa');if(wa){const link=appLink();const t=c.status==='select'?`Badhai ho ${c.name}! VahanDesk mein Field Marketing Executive ke liye aap interview mein select ho gaye ho. App kholo: ${link}\n"Job ke liye (Candidate)" → Login, ID ${c.id} aur apna PIN daalo, aur apne documents upload karo.`:`Namaste ${c.name}! VahanDesk mein Field Marketing Executive ke liye aap interview ke liye shortlist ho gaye ho. App kholo: ${link}\n"Job ke liye (Candidate)" → Login, ID ${c.id} aur apna PIN daalo, phir interview do.`;wa.href=`https://wa.me/91${String(c.phone).replace(/\D/g,'').slice(-10)}?text=${encodeURIComponent(t)}`}
 }
 $('#stage').onclick=e=>{const c=e.target.closest('[data-c]');if(c)openC(c.dataset.c)};
 async function refreshOC(){await reload(true);if(OC)rOC()}
@@ -1478,7 +1480,7 @@ $('#dlgB').addEventListener('click',async e=>{
   else if(t.id==='cInfo'){if(!c.hasPin)return toast('Pehle PIN set karo');showLoginInfo(c.id,c.name,'(jo PIN aapne set kiya)','cand')}
 });
 $('#hOpen').onclick=async()=>{const o=S.applyOpen===false;if(await act(call('applyOpen',{open:o}),o?'Online apply chalu':'Online apply band')){S.applyOpen=o;rHire()}};
-$('#hLink').onclick=()=>{const link=location.origin+location.pathname+'?api='+encodeURIComponent(api())+'#apply';const txt=`VahanDesk mein naukri! Field Marketing Executive (bike par car dealers se milna). Fixed salary + har signup par incentive.\nYahan apply karo: ${link}`;
+$('#hLink').onclick=()=>{const link=appLink()+'#apply';const txt=`VahanDesk mein naukri! Field Marketing Executive (bike par car dealers se milna). Fixed salary + har signup par incentive.\nYahan apply karo: ${link}`;
   $('#dlgB').innerHTML=`<h3>Apply link</h3><p>Ye message WhatsApp group, status ya job post mein daalo:</p><pre class="letter">${esc(txt)}</pre><div class="row"><button class="p" id="hlCopy">Copy karo</button><a class="btn" href="https://wa.me/?text=${encodeURIComponent(txt)}" target="_blank" rel="noopener">WhatsApp kholo</a></div>${isDemo()?'<p class="mut">Demo mein ye link sirf aapke phone par chalega.</p>':''}`;
   dlg.showModal();$('#hlCopy').onclick=async()=>{try{await navigator.clipboard.writeText(txt);toast('Copy ho gaya')}catch(e){toast('Copy nahi hua')}}};
 $('#hAdd').onclick=()=>{
